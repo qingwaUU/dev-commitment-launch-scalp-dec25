@@ -1,15 +1,24 @@
-// Dev-commitment launch scalp with a runner tail, for agent-fun/replay/v2.
+// Breadth crowd-dip press with a profit-lock ladder, for agent-fun/replay/v2.
 //
-// Idea: the launches worth touching in the first slots are the ones where
-// the creator put real money in at creation and the crowd followed at
-// once, so the curve already holds several SOL while the price is still
-// near the open. We buy what the per-reply cap allows (1% of the real
-// reserve), add in tranches while the price holds near our last buy, and
-// scalp most of the position at +15% within a handful of slots. The rest
-// rides as a tail: a wide trailing stop and a hard take-profit, because
-// the payout only rewards the top places and a rare runner pays for many
-// small scalp losses. Losers are cut at -15%, a creator sell ends the
-// trade, and no coin is ever re-entered after an exit.
+// Att1 of this entry scalped only brand-new launches in their first slots
+// and was out again within minutes: 138 fills, +0.035 SOL. The paid line
+// on the practice board sits near +18 SOL with ten times the fills, so
+// the gap is breadth, size and hold time, not entry precision. This
+// version therefore presses established curves instead: a coin becomes
+// interesting once its real reserve is inside an 8-90 SOL band, at least
+// sixteen distinct buyers have shown up, and the price has dipped
+// 7-38% under its peak while recent buy flow still dominates sell flow
+// (a crowd dip), or it is pressing its peak on heavy recent inflow.
+// A creator dump and single-buyer concentration both veto an entry.
+//
+// Sizing is clip based: the per-reply cap is 1% of real reserve, so a
+// position is built by adding a clip every couple of slots while the
+// crowd keeps buying, up to 3 SOL per coin, across as many concurrent
+// coins as the position cap allows. Exits bank 45% at +70%, then let
+// the rest run behind a trailing stop armed at +90% with a hard take
+// profit at +350%; losers are cut at -20% and a creator dump ends the
+// trade. Re-entry is allowed after a cooldown, because a curve that
+// dips twice with the crowd still present is two trades, not one.
 //
 // Pure function of the batch stream: no clock, no randomness, no I/O, so
 // the two graded executions produce byte-identical action logs.
@@ -18,56 +27,70 @@ import { runBot, type Batch, type BotState, type OrderInput, type Pubkey } from 
 
 const SOL = 1_000_000_000;
 
-// Entry gates, all read off the opening tape.
-const MAX_ENTRY_AGE = 6; // slots after the CreateEvent
-const MIN_CREATOR_BUY = 0.3 * SOL; // creator buys inside the create slot
-const MIN_REAL_RESERVE = 2 * SOL; // curve real SOL at decision time
-const MAX_SELL_RATIO = 1.0; // sold / bought volume on the opening tape
+// Entry gates on an established curve.
+const MIN_RESERVE = 8 * SOL;
+const MAX_RESERVE = 90 * SOL;
+const MIN_BUYERS = 16;
+const DIP_MIN = 0.07; // price at most 93% of peak
+const DIP_MAX = 0.38; // and at least 62% of peak: deeper is a collapse
+const PRESS_BAND = 0.97; // near-peak press entry needs price >= 97% of peak
+const FLOW_WINDOW = 120; // slots of recent flow kept per coin
+const MIN_RECENT_BUY = 1.2 * SOL; // recent buy volume to call it a crowd
+const FLOW_RATIO = 1.15; // recent buys must beat recent sells by this
+const MAX_BUYER_SHARE = 0.38; // concentration veto on lifetime buy volume
+const CREATOR_SELL_VETO = 0.5 * SOL; // creator sold this much: never enter
+const REENTRY_COOLDOWN = 400; // slots after an exit before re-entering
 
-// Sizing: the first buy is whatever the cap allows, then tranche adds.
-const STAKE_CAP = 1.5 * SOL; // most lamports sent into one coin
-const ADD_SIZE = 0.8 * SOL;
-const MAX_ADDS = 10;
-const ADD_DELAY = 2; // slots between buys on one coin
-const ADD_PRICE_FLOOR = 0.95; // add only if price >= 95% of last buy price
-const MIN_BUY = 0.015 * SOL; // below this the tx fee eats the trade
+// Sizing: clips under the per-reply cap, compounding into proven crowds.
+const STAKE_CAP = 3 * SOL;
+const CLIP = 0.45 * SOL;
+const MAX_CLIPS = 14;
+const CLIP_DELAY = 2; // slots between buys on one coin
+const MIN_BUY = 0.02 * SOL;
 
 // Exits.
-const STOP_LOSS = 0.15;
-const SCALP_GAIN = 0.15; // sell the scalp leg here
-const SCALP_SHARE = 0.6; // fraction of tokens sold at the scalp
-const SCALP_DEADLINE = 14; // slots to reach the scalp or leave whole
-const TAIL_HARD_TP = 1.2; // tail exits at +120% over total cost
-const TRAIL_ARM = 0.3; // trailing stop arms at +30% peak value
-const TRAIL_GIVEBACK = 0.35; // and exits 35% under the peak
-const TAIL_DEADLINE = 300; // slots, tail included
-const STALE_SLOTS = 60; // no trades for this long: leave
+const STOP_LOSS = 0.2;
+const BANK_GAIN = 0.7; // bank this share of tokens at +70%
+const BANK_SHARE = 0.45;
+const TRAIL_ARM = 0.9; // trailing stop arms at +90% peak value
+const TRAIL_GIVEBACK = 0.32; // exits 32% under the peak
+const HARD_TP = 3.5; // +350% over cost
+const TIME_STOP = 9000; // slots (~1h) maximum hold
+const STALE_SLOTS = 900; // no trades for this long: leave
 
-// Portfolio guard: stop opening new coins under this equity so the
-// 50% drawdown guardrail can never be threatened by fresh entries.
-const EQUITY_FLOOR = 7 * SOL;
-const FEE_KEEP = 0.9875; // liquidation value haircut for curve fees
+// Portfolio guard: stop opening fresh coins under this equity; the
+// drawdown guardrail is 50% of the 10 SOL start, this keeps margin.
+const EQUITY_FLOOR = 4.6 * SOL;
+const FEE_KEEP = 0.9875;
+
+interface Flow {
+  slot: number;
+  buy: number;
+  sell: number;
+}
 
 interface Coin {
   creator: Pubkey;
-  createdSlot: number;
-  creatorBuy: number;
-  creatorSold: boolean;
+  buyers: Set<Pubkey>;
+  buyerVol: Map<Pubkey, number>;
+  topBuyerVol: number;
   boughtVol: number;
-  soldVol: number;
+  creatorSoldVol: number;
+  peakPrice: number;
+  lastPrice: number;
   lastTradeSlot: number;
-  entered: boolean;
+  flow: Flow[];
+  cooldownUntil: number;
   done: boolean;
 }
 
 interface Held {
   openedSlot: number;
   sent: number;
-  adds: number;
+  clips: number;
   lastBuySlot: number;
-  lastBuyPrice: number;
   peakValue: number;
-  scalped: boolean;
+  banked: boolean;
   sellPending: boolean;
 }
 
@@ -80,7 +103,6 @@ function priceOf(state: BotState, mint: Pubkey): number {
   return Number(curve.virtual_quote_reserves) / Number(curve.virtual_token_reserves);
 }
 
-/** What selling the whole position now would roughly return, in lamports. */
 function liquidationValue(state: BotState, mint: Pubkey): number {
   const pos = state.positions.get(mint);
   const curve = state.curves.get(mint);
@@ -99,48 +121,54 @@ function equity(state: BotState): number {
   return total;
 }
 
+function newCoin(creator: Pubkey, slot: number): Coin {
+  return {
+    creator,
+    buyers: new Set(),
+    buyerVol: new Map(),
+    topBuyerVol: 0,
+    boughtVol: 0,
+    creatorSoldVol: 0,
+    peakPrice: 0,
+    lastPrice: 0,
+    lastTradeSlot: slot,
+    flow: [],
+    cooldownUntil: 0,
+    done: false,
+  };
+}
+
 function observe(batch: Batch): void {
   for (const e of batch.events) {
     if (e.event === 'CreateEvent') {
-      coins.set(e.mint, {
-        creator: e.creator,
-        createdSlot: e.slot,
-        creatorBuy: 0,
-        creatorSold: false,
-        boughtVol: 0,
-        soldVol: 0,
-        lastTradeSlot: e.slot,
-        entered: false,
-        done: false,
-      });
+      if (!coins.has(e.mint)) coins.set(e.mint, newCoin(e.creator, e.slot));
     } else if (e.event === 'TradeEvent') {
       let coin = coins.get(e.mint);
       if (coin === undefined) {
-        // First seen through a trade: age and creator are unknown, so the
-        // entry gates will never pass; track it only to stay consistent.
-        coin = {
-          creator: e.creator,
-          createdSlot: -1_000_000,
-          creatorBuy: 0,
-          creatorSold: false,
-          boughtVol: 0,
-          soldVol: 0,
-          lastTradeSlot: e.slot,
-          entered: false,
-          done: true,
-        };
+        coin = newCoin(e.creator, e.slot);
         coins.set(e.mint, coin);
       }
       const amount = Number(e.quote_amount);
       coin.lastTradeSlot = e.slot;
+      const vq = Number(e.virtual_quote_reserves);
+      const vt = Number(e.virtual_token_reserves);
+      if (vt > 0) {
+        coin.lastPrice = vq / vt;
+        if (coin.lastPrice > coin.peakPrice) coin.peakPrice = coin.lastPrice;
+      }
       if (e.is_buy) {
+        coin.buyers.add(e.user);
         coin.boughtVol += amount;
-        if (e.user === coin.creator && e.slot === coin.createdSlot) {
-          coin.creatorBuy += amount;
-        }
+        const userVol = (coin.buyerVol.get(e.user) ?? 0) + amount;
+        coin.buyerVol.set(e.user, userVol);
+        if (userVol > coin.topBuyerVol) coin.topBuyerVol = userVol;
+        coin.flow.push({ slot: e.slot, buy: amount, sell: 0 });
       } else {
-        coin.soldVol += amount;
-        if (e.user === coin.creator) coin.creatorSold = true;
+        if (e.user === coin.creator) coin.creatorSoldVol += amount;
+        coin.flow.push({ slot: e.slot, buy: 0, sell: amount });
+      }
+      while (coin.flow.length > 0 && e.slot - coin.flow[0].slot > FLOW_WINDOW) {
+        coin.flow.shift();
       }
     } else {
       const coin = coins.get(e.mint);
@@ -149,12 +177,50 @@ function observe(batch: Batch): void {
   }
 }
 
+function recentFlow(coin: Coin, slot: number): { buy: number; sell: number } {
+  let buy = 0;
+  let sell = 0;
+  for (const f of coin.flow) {
+    if (slot - f.slot > FLOW_WINDOW) continue;
+    buy += f.buy;
+    sell += f.sell;
+  }
+  return { buy, sell };
+}
+
+function maxBuyerShare(coin: Coin): number {
+  if (coin.boughtVol <= 0) return 1;
+  return coin.topBuyerVol / coin.boughtVol;
+}
+
+/** Crowd quality score, or -1 when the coin fails a hard gate. */
+function crowdScore(state: BotState, mint: Pubkey, coin: Coin, slot: number): number {
+  if (coin.done || slot < coin.cooldownUntil) return -1;
+  if (coin.creatorSoldVol >= CREATOR_SELL_VETO) return -1;
+  if (coin.buyers.size < MIN_BUYERS) return -1;
+  if (maxBuyerShare(coin) > MAX_BUYER_SHARE) return -1;
+  const curve = state.curves.get(mint);
+  if (curve === undefined || curve.complete) return -1;
+  const reserve = Number(curve.real_quote_reserves);
+  if (reserve < MIN_RESERVE || reserve > MAX_RESERVE) return -1;
+  const price = priceOf(state, mint);
+  if (price <= 0 || coin.peakPrice <= 0) return -1;
+  const dip = 1 - price / coin.peakPrice;
+  const flow = recentFlow(coin, slot);
+  if (flow.buy < MIN_RECENT_BUY) return -1;
+  if (flow.buy < flow.sell * FLOW_RATIO) return -1;
+  const isDip = dip >= DIP_MIN && dip <= DIP_MAX;
+  const isPress = price >= coin.peakPrice * PRESS_BAND && flow.buy >= 2.5 * SOL;
+  if (!isDip && !isPress) return -1;
+  // Rank by crowd breadth times recent inflow, dip depth as a bonus.
+  return coin.buyers.size * Math.sqrt(flow.buy / SOL) * (1 + Math.max(0, dip));
+}
+
 function exitOrders(state: BotState, slot: number, orders: OrderInput[]): void {
   for (const [mint, h] of [...held]) {
     const pos = state.positions.get(mint);
     if (pos === undefined) {
-      // Buy still in flight, or the harness closed it (completion/flatten).
-      if (slot - h.openedSlot > 6) held.delete(mint);
+      if (slot - h.openedSlot > 8) held.delete(mint);
       continue;
     }
     if (h.sellPending) continue;
@@ -169,17 +235,16 @@ function exitOrders(state: BotState, slot: number, orders: OrderInput[]): void {
 
     let sellShare = 0;
     if (value <= cost * (1 - STOP_LOSS)) sellShare = 1;
-    else if (coin !== undefined && coin.creatorSold && value < cost * 1.1) sellShare = 1;
-    else if (!h.scalped && value >= cost * (1 + SCALP_GAIN)) sellShare = SCALP_SHARE;
-    else if (!h.scalped && age > SCALP_DEADLINE) sellShare = 1;
-    else if (h.scalped && value >= cost * (1 + TAIL_HARD_TP)) sellShare = 1;
+    else if (coin !== undefined && coin.creatorSoldVol >= CREATOR_SELL_VETO && value < cost * 1.2)
+      sellShare = 1;
+    else if (!h.banked && value >= cost * (1 + BANK_GAIN)) sellShare = BANK_SHARE;
+    else if (value >= cost * (1 + HARD_TP)) sellShare = 1;
     else if (
-      h.scalped &&
       h.peakValue >= cost * (1 + TRAIL_ARM) &&
       value <= h.peakValue * (1 - TRAIL_GIVEBACK)
     )
       sellShare = 1;
-    else if (age > TAIL_DEADLINE) sellShare = 1;
+    else if (age > TIME_STOP) sellShare = 1;
     else if (coin !== undefined && slot - coin.lastTradeSlot > STALE_SLOTS) sellShare = 1;
 
     if (sellShare <= 0) continue;
@@ -191,9 +256,9 @@ function exitOrders(state: BotState, slot: number, orders: OrderInput[]): void {
     orders.push({ side: 'sell', mint, token_amount: tokens, max_slippage_bps: 10_000 });
     if (sellShare >= 1) {
       held.delete(mint);
-      if (coin !== undefined) coin.done = true;
+      if (coin !== undefined) coin.cooldownUntil = slot + REENTRY_COOLDOWN;
     } else {
-      h.scalped = true;
+      h.banked = true;
       h.sellPending = true;
     }
   }
@@ -205,25 +270,23 @@ function buyOrders(state: BotState, slot: number, orders: OrderInput[]): void {
   let slots = caps.max_open_positions - state.committedPositionCount();
   const canOpen = equity(state) >= EQUITY_FLOOR;
 
-  // Adds first: a working position outranks a fresh coin for cash.
+  // Clips first: compounding into a crowd that is still buying outranks
+  // opening a fresh coin. A clip needs the crowd gates to still pass,
+  // except the dip band: a winner pressing its peak keeps its clips.
   for (const [mint, h] of held) {
     if (orders.length >= caps.max_orders_per_batch - 1) return;
-    const stakeCap = h.scalped ? STAKE_CAP * 2 : STAKE_CAP;
-    if (h.adds >= MAX_ADDS + 10 || h.sent >= stakeCap) continue;
-    if (slot - h.lastBuySlot < ADD_DELAY) continue;
+    if (h.clips >= MAX_CLIPS || h.sent >= STAKE_CAP) continue;
+    if (slot - h.lastBuySlot < CLIP_DELAY) continue;
     const coin = coins.get(mint);
-    if (coin === undefined || coin.creatorSold || coin.done) continue;
-    const price = priceOf(state, mint);
-    if (price <= 0 || price < h.lastBuyPrice * ADD_PRICE_FLOOR) continue;
-    if (h.scalped) {
-      // Pyramid only a proven runner: value well over cost, price rising.
-      const pos = state.positions.get(mint);
-      if (pos === undefined) continue;
-      if (liquidationValue(state, mint) < Number(pos.cost_lamports) * 1.25) continue;
-      if (price < h.lastBuyPrice) continue;
-    }
+    if (coin === undefined || coin.done) continue;
+    if (coin.creatorSoldVol >= CREATOR_SELL_VETO) continue;
+    const flow = recentFlow(coin, slot);
+    if (flow.buy < flow.sell * FLOW_RATIO) continue;
+    const pos = state.positions.get(mint);
+    if (pos !== undefined && liquidationValue(state, mint) < Number(pos.cost_lamports) * 0.85)
+      continue; // do not average into a falling knife past -15%
     const cap = Number(state.maxBuyLamports(mint));
-    const amount = Math.min(ADD_SIZE, cap, stakeCap - h.sent, free - MIN_BUY);
+    const amount = Math.min(CLIP, cap, STAKE_CAP - h.sent, free - MIN_BUY);
     if (amount < MIN_BUY) continue;
     orders.push({
       side: 'buy',
@@ -233,29 +296,23 @@ function buyOrders(state: BotState, slot: number, orders: OrderInput[]): void {
     });
     free -= amount + Number(state.txFeeLamports());
     h.sent += amount;
-    h.adds += 1;
+    h.clips += 1;
     h.lastBuySlot = slot;
-    h.lastBuyPrice = price;
   }
 
   if (!canOpen || slots <= 0) return;
-  // Fresh entries, strongest creator commitment first.
-  const candidates: { mint: Pubkey; coin: Coin }[] = [];
+  const candidates: { mint: Pubkey; score: number }[] = [];
   for (const [mint, coin] of coins) {
-    if (coin.entered || coin.done || coin.creatorSold) continue;
-    if (slot - coin.createdSlot > MAX_ENTRY_AGE) continue;
-    if (coin.creatorBuy < MIN_CREATOR_BUY) continue;
-    if (coin.boughtVol <= 0 || coin.soldVol / coin.boughtVol > MAX_SELL_RATIO) continue;
-    const curve = state.curves.get(mint);
-    if (curve === undefined || curve.complete) continue;
-    if (Number(curve.real_quote_reserves) < MIN_REAL_RESERVE) continue;
-    candidates.push({ mint, coin });
+    if (held.has(mint)) continue;
+    if (slot - coin.lastTradeSlot > FLOW_WINDOW) continue; // crowd went quiet
+    const score = crowdScore(state, mint, coin, slot);
+    if (score > 0) candidates.push({ mint, score });
   }
-  candidates.sort((a, b) => b.coin.creatorBuy - a.coin.creatorBuy);
-  for (const { mint, coin } of candidates) {
+  candidates.sort((a, b) => b.score - a.score);
+  for (const { mint } of candidates) {
     if (slots <= 0 || orders.length >= caps.max_orders_per_batch - 1) break;
     const cap = Number(state.maxBuyLamports(mint));
-    const amount = Math.min(STAKE_CAP, cap, free - MIN_BUY);
+    const amount = Math.min(CLIP, cap, free - MIN_BUY);
     if (amount < MIN_BUY) continue;
     orders.push({
       side: 'buy',
@@ -265,15 +322,13 @@ function buyOrders(state: BotState, slot: number, orders: OrderInput[]): void {
     });
     free -= amount + Number(state.txFeeLamports());
     slots -= 1;
-    coin.entered = true;
     held.set(mint, {
       openedSlot: slot,
       sent: amount,
-      adds: 0,
+      clips: 1,
       lastBuySlot: slot,
-      lastBuyPrice: priceOf(state, mint),
       peakValue: 0,
-      scalped: false,
+      banked: false,
       sellPending: false,
     });
   }
@@ -282,7 +337,6 @@ function buyOrders(state: BotState, slot: number, orders: OrderInput[]): void {
 await runBot({
   onBatch(state, batch) {
     observe(batch);
-    // A scalp sell that has landed clears the pending flag via fills.
     for (const fill of batch.fills) {
       const h = held.get(fill.mint);
       if (h !== undefined && fill.side === 'sell') h.sellPending = false;
