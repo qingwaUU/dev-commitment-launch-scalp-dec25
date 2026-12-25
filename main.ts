@@ -1,70 +1,115 @@
-// Proven-coin winner-pyramid with fast capital recycle, replay v2.
+// Dev-commitment launch churn with a proven-coin second sleeve,
+// for agent-fun/replay/v2.
 //
-// Board read (649 entries): the paid ten banked +28 to +105 SOL on
-// 441-1762 fills over 27-115 coins. Our first attempt made +0.035 SOL
-// on 138 fills: the failure was size, turnover and hold time, not
-// entry precision. The second attempt averaged clips into crowd dips
-// whether the position was winning or not. This version inverts that:
-// it only presses coins already proven by reserve and buyer breadth,
-// only pyramids a position that is already in profit (never averages
-// down), banks most of a winner early so the same capital can trade
-// again, and recycles losers and stale coins quickly.
+// The first attempt of this entry (creator-commitment launch scalp,
+// 1.5 SOL stake cap, +15% scalp, no re-entry) made money but far too
+// little: 138 fills over 31 mints. The paid places on this board run
+// 586-2803 fills over 31-115 mints and bank several SOL, so this
+// version keeps the profitable launch skeleton and scales its churn:
 //
-// Entry: real reserve 15-85 SOL, at least 22 distinct buyers, no
-// creator dump, no single buyer over 34% of lifetime buy volume, and
-// either a 10-32% dip under the peak with buy flow dominating, or a
-// near-peak press on heavy inflow. Sizing uses the full per-order cap
-// (1% of reserve) as the clip, boosted once a position is up 20%,
-// up to 4.2 SOL per coin across the five position slots. Exits bank
-// 80% at +60%, trail the tail, cut at -15%, and leave stale coins;
-// re-entry after a short cooldown turns one proven curve into several
-// round trips. Deterministic: no clock, no randomness, no I/O.
+//   * Launch sleeve, gates loosened: creator buy >= 0.2 SOL in the
+//     first two slots, entry age <= 10 slots, real reserve >= 1.5 SOL.
+//     Stake cap 2.2 SOL per coin, split adds every slot while price
+//     holds, bank 55% at +18%, then harvest-rebuy the dip and bank
+//     again (up to three cycles) instead of leaving after one scalp.
+//   * Proven sleeve, small clips: reserve 15-85 SOL, >= 22 distinct
+//     buyers, price 10-32% under its peak with buy flow dominating.
+//     Stake cap 1.2 SOL, bank 60% at +30%, trail the tail.
+//   * Re-entry: a coin exited whole can be bought again after a
+//     25-slot cooldown if it still passes the proven gates (max
+//     three entries per mint), so one runner can pay several times.
+//
+// Guardrails are deliberately tighter than a previous attempt that
+// blew the 50% drawdown rule with a 4.2 SOL stake cap and a 5.2 SOL
+// equity floor: here no fresh coin opens under 7.3 SOL equity, total
+// committed stake is capped, losers are cut at -13%, and adds only
+// ever go into positions already in profit once banked.
+//
+// Pure function of the batch stream: no clock, no randomness, no I/O,
+// so the two graded executions produce byte-identical action logs.
 
 import { runBot, type Batch, type BotState, type OrderInput, type Pubkey } from './vendor/makefun-bot.ts';
 
 const SOL = 1_000_000_000;
-const MIN_RESERVE = 15 * SOL;
-const MAX_RESERVE = 85 * SOL;
-const MIN_BUYERS = 22;
-const DIP_MIN = 0.10;
-const DIP_MAX = 0.32;
-const PRESS_BAND = 0.965;
-const FLOW_WINDOW = 160;
-const MIN_RECENT_BUY = 1.6 * SOL;
-const FLOW_RATIO = 1.25;
-const MAX_BUYER_SHARE = 0.34;
-const CREATOR_SELL_VETO = 0.4 * SOL;
-const REENTRY_COOLDOWN = 80;
 
-const STAKE_CAP = 4.2 * SOL;
-const BOOST_AT = 1.20;
-const BOOST_MULT = 2.2;
-const MAX_CLIPS = 22;
-const CLIP_DELAY = 1;
-const MIN_BUY = 0.03 * SOL;
-const CASH_BUFFER = 0.35 * SOL;
+// Launch sleeve gates, read off the opening tape.
+const MAX_ENTRY_AGE = 10; // slots after the CreateEvent
+const MIN_CREATOR_BUY = 0.2 * SOL; // creator buys in the first two slots
+const MIN_REAL_RESERVE = 1.5 * SOL; // curve real SOL at decision time
+const MAX_SELL_RATIO = 1.2; // sold / bought volume on the opening tape
 
-const STOP_LOSS = 0.15;
-const BANK_GAIN = 0.60;
-const BANK_SHARE = 0.80;
-const TRAIL_ARM = 0.60;
-const TRAIL_GIVEBACK = 0.26;
-const HARD_TP = 2.6;
-const TIME_STOP = 3200;
-const STALE_SLOTS = 420;
-const EQUITY_FLOOR = 5.2 * SOL;
-const FEE_KEEP = 0.9875;
+// Proven sleeve gates, for curves that already drew a crowd.
+const PROVEN_MIN_RESERVE = 15 * SOL;
+const PROVEN_MAX_RESERVE = 85 * SOL;
+const PROVEN_MIN_BUYERS = 22;
+const PROVEN_MIN_DIP = 0.1; // price at least 10% under peak
+const PROVEN_MAX_DIP = 0.32; // but not a collapse
+const PROVEN_MIN_FLOW = 1.2; // bought volume vs sold volume
 
-interface Flow { slot: number; buy: number; sell: number; }
+// Sizing: first buy is whatever the per-reply cap allows (1% of the
+// real reserve), then split adds up to the stake cap.
+const LAUNCH_STAKE_CAP = 2.2 * SOL;
+const PROVEN_STAKE_CAP = 1.2 * SOL;
+const ADD_SIZE = 0.9 * SOL;
+const MAX_ADDS = 40;
+const ADD_DELAY = 1; // slots between buys on one coin
+const ADD_PRICE_FLOOR = 0.94; // add only if price >= 94% of last buy
+const MIN_BUY = 0.012 * SOL; // below this the tx fee eats the trade
+const CASH_BUFFER = 0.3 * SOL; // never commit the last of the cash
+const MAX_TOTAL_STAKE = 7 * SOL; // committed across all open coins
+
+// Exits.
+const STOP_LOSS = 0.13;
+const LAUNCH_BANK_GAIN = 0.18; // bank the launch leg here
+const LAUNCH_BANK_SHARE = 0.55;
+const LAUNCH_DEADLINE = 22; // slots to bank or leave whole
+const PROVEN_BANK_GAIN = 0.3;
+const PROVEN_BANK_SHARE = 0.6;
+const PROVEN_DEADLINE = 150;
+const MAX_CYCLES = 3; // bank / harvest-rebuy rounds per entry
+const REBUY_DIP = 0.88; // rebuy at <= 88% of the coin peak price
+const TAIL_HARD_TP = 1.5; // tail exits at +150% over cost
+const TRAIL_ARM = 0.35; // trailing stop arms at +35% peak value
+const TRAIL_GIVEBACK = 0.3; // and exits 30% under the peak
+const TAIL_DEADLINE = 500; // slots, tail included
+const STALE_SLOTS = 45; // no trades for this long: leave
+const REENTRY_COOLDOWN = 25; // slots before a coin can be re-bought
+const MAX_ENTRIES = 3; // per mint, across the whole replay
+
+// Portfolio guard: stop opening new coins under this equity so the
+// 50% drawdown guardrail can never be threatened by fresh entries.
+const EQUITY_FLOOR = 7.3 * SOL;
+const ADD_EQUITY_FLOOR = 6.8 * SOL;
+const FEE_KEEP = 0.9875; // liquidation value haircut for curve fees
+
 interface Coin {
-  creator: Pubkey; buyers: Set<Pubkey>; buyerVol: Map<Pubkey, number>;
-  topBuyerVol: number; boughtVol: number; creatorSoldVol: number;
-  peakPrice: number; lastPrice: number; lastTradeSlot: number;
-  flow: Flow[]; cooldownUntil: number; done: boolean;
+  creator: Pubkey;
+  createdSlot: number;
+  creatorBuy: number;
+  creatorSold: boolean;
+  boughtVol: number;
+  soldVol: number;
+  buyers: Set<Pubkey>;
+  peakPrice: number;
+  lastTradeSlot: number;
+  entries: number;
+  cooldownUntil: number;
+  done: boolean;
 }
+
 interface Held {
-  openedSlot: number; sent: number; clips: number; lastBuySlot: number;
-  peakValue: number; banked: boolean; sellPending: boolean;
+  sleeve: 'launch' | 'proven';
+  openedSlot: number;
+  cycleStartSlot: number; // bank deadline counts from here
+  firstBuyPrice: number;
+  sent: number; // net lamports committed (banked share subtracted)
+  adds: number;
+  lastBuySlot: number;
+  lastBuyPrice: number;
+  peakValue: number;
+  banked: boolean;
+  cycles: number;
+  sellPending: boolean;
 }
 
 const coins = new Map<Pubkey, Coin>();
@@ -76,13 +121,15 @@ function priceOf(state: BotState, mint: Pubkey): number {
   return Number(curve.virtual_quote_reserves) / Number(curve.virtual_token_reserves);
 }
 
+/** What selling the whole position now would roughly return. */
 function liquidationValue(state: BotState, mint: Pubkey): number {
   const pos = state.positions.get(mint);
   const curve = state.curves.get(mint);
   if (pos === undefined || curve === undefined) return 0;
   const tokens = Number(pos.token_amount);
   if (tokens <= 0) return 0;
-  const gross = (tokens * Number(curve.virtual_quote_reserves)) /
+  const gross =
+    (tokens * Number(curve.virtual_quote_reserves)) /
     (Number(curve.virtual_token_reserves) + tokens);
   return gross * FEE_KEEP;
 }
@@ -93,82 +140,89 @@ function equity(state: BotState): number {
   return total;
 }
 
-function newCoin(creator: Pubkey, slot: number): Coin {
-  return {
-    creator, buyers: new Set(), buyerVol: new Map(), topBuyerVol: 0,
-    boughtVol: 0, creatorSoldVol: 0, peakPrice: 0, lastPrice: 0,
-    lastTradeSlot: slot, flow: [], cooldownUntil: 0, done: false,
-  };
+function totalStake(): number {
+  let total = 0;
+  for (const h of held.values()) total += h.sent;
+  return total;
 }
 
-function observe(batch: Batch): void {
+function stakeCapOf(h: Held): number {
+  return h.sleeve === 'launch' ? LAUNCH_STAKE_CAP : PROVEN_STAKE_CAP;
+}
+
+function observe(state: BotState, batch: Batch): void {
   for (const e of batch.events) {
     if (e.event === 'CreateEvent') {
-      if (!coins.has(e.mint)) coins.set(e.mint, newCoin(e.creator, e.slot));
+      coins.set(e.mint, {
+        creator: e.creator,
+        createdSlot: e.slot,
+        creatorBuy: 0,
+        creatorSold: false,
+        boughtVol: 0,
+        soldVol: 0,
+        buyers: new Set(),
+        peakPrice: 0,
+        lastTradeSlot: e.slot,
+        entries: 0,
+        cooldownUntil: 0,
+        done: false,
+      });
     } else if (e.event === 'TradeEvent') {
       let coin = coins.get(e.mint);
-      if (coin === undefined) { coin = newCoin(e.creator, e.slot); coins.set(e.mint, coin); }
+      if (coin === undefined) {
+        // First seen through a trade: creation slot unknown, so the
+        // launch gates never pass, but the proven sleeve can still
+        // judge it on reserve, buyers and dip.
+        coin = {
+          creator: e.creator,
+          createdSlot: -1_000_000,
+          creatorBuy: 0,
+          creatorSold: false,
+          boughtVol: 0,
+          soldVol: 0,
+          buyers: new Set(),
+          peakPrice: 0,
+          lastTradeSlot: e.slot,
+          entries: 0,
+          cooldownUntil: 0,
+          done: false,
+        };
+        coins.set(e.mint, coin);
+      }
       const amount = Number(e.quote_amount);
       coin.lastTradeSlot = e.slot;
-      const vq = Number(e.virtual_quote_reserves);
-      const vt = Number(e.virtual_token_reserves);
-      if (vt > 0) {
-        coin.lastPrice = vq / vt;
-        if (coin.lastPrice > coin.peakPrice) coin.peakPrice = coin.lastPrice;
-      }
       if (e.is_buy) {
-        coin.buyers.add(e.user);
         coin.boughtVol += amount;
-        const userVol = (coin.buyerVol.get(e.user) ?? 0) + amount;
-        coin.buyerVol.set(e.user, userVol);
-        if (userVol > coin.topBuyerVol) coin.topBuyerVol = userVol;
-        coin.flow.push({ slot: e.slot, buy: amount, sell: 0 });
+        coin.buyers.add(e.user);
+        if (e.user === coin.creator && e.slot <= coin.createdSlot + 1) {
+          coin.creatorBuy += amount;
+        }
       } else {
-        if (e.user === coin.creator) coin.creatorSoldVol += amount;
-        coin.flow.push({ slot: e.slot, buy: 0, sell: amount });
+        coin.soldVol += amount;
+        if (e.user === coin.creator) coin.creatorSold = true;
       }
-      while (coin.flow.length > 0 && e.slot - coin.flow[0].slot > FLOW_WINDOW) coin.flow.shift();
     } else {
       const coin = coins.get(e.mint);
       if (coin !== undefined) coin.done = true;
     }
   }
-}
-
-function recentFlow(coin: Coin, slot: number): { buy: number; sell: number } {
-  let buy = 0; let sell = 0;
-  for (const f of coin.flow) {
-    if (slot - f.slot > FLOW_WINDOW) continue;
-    buy += f.buy; sell += f.sell;
+  // Track each traded coin's peak curve price for dip measurement.
+  for (const e of batch.events) {
+    const coin = coins.get(e.mint);
+    if (coin === undefined) continue;
+    const price = priceOf(state, e.mint);
+    if (price > coin.peakPrice) coin.peakPrice = price;
   }
-  return { buy, sell };
-}
-
-function provenScore(state: BotState, mint: Pubkey, coin: Coin, slot: number): number {
-  if (coin.done || slot < coin.cooldownUntil) return -1;
-  if (coin.creatorSoldVol >= CREATOR_SELL_VETO) return -1;
-  if (coin.buyers.size < MIN_BUYERS) return -1;
-  if (coin.boughtVol <= 0 || coin.topBuyerVol / coin.boughtVol > MAX_BUYER_SHARE) return -1;
-  const curve = state.curves.get(mint);
-  if (curve === undefined || curve.complete) return -1;
-  const reserve = Number(curve.real_quote_reserves);
-  if (reserve < MIN_RESERVE || reserve > MAX_RESERVE) return -1;
-  const price = priceOf(state, mint);
-  if (price <= 0 || coin.peakPrice <= 0) return -1;
-  const dip = 1 - price / coin.peakPrice;
-  const flow = recentFlow(coin, slot);
-  if (flow.buy < MIN_RECENT_BUY || flow.buy < flow.sell * FLOW_RATIO) return -1;
-  const isDip = dip >= DIP_MIN && dip <= DIP_MAX;
-  const isPress = price >= coin.peakPrice * PRESS_BAND && flow.buy >= 3 * SOL;
-  if (!isDip && !isPress) return -1;
-  return coin.buyers.size * Math.sqrt(flow.buy / SOL) * (1 + Math.max(0, dip)) *
-    Math.sqrt(reserve / (30 * SOL));
 }
 
 function exitOrders(state: BotState, slot: number, orders: OrderInput[]): void {
   for (const [mint, h] of [...held]) {
     const pos = state.positions.get(mint);
-    if (pos === undefined) { if (slot - h.openedSlot > 8) held.delete(mint); continue; }
+    if (pos === undefined) {
+      // Buy still in flight, or the harness closed it (completion/flatten).
+      if (slot - h.openedSlot > 6) held.delete(mint);
+      continue;
+    }
     if (h.sellPending) continue;
     const curve = state.curves.get(mint);
     if (curve !== undefined && curve.complete) continue;
@@ -178,86 +232,201 @@ function exitOrders(state: BotState, slot: number, orders: OrderInput[]): void {
     if (value > h.peakValue) h.peakValue = value;
     const coin = coins.get(mint);
     const age = slot - h.openedSlot;
+    const bankGain = h.sleeve === 'launch' ? LAUNCH_BANK_GAIN : PROVEN_BANK_GAIN;
+    const bankShare = h.sleeve === 'launch' ? LAUNCH_BANK_SHARE : PROVEN_BANK_SHARE;
+    const deadline = h.sleeve === 'launch' ? LAUNCH_DEADLINE : PROVEN_DEADLINE;
+
     let sellShare = 0;
     if (value <= cost * (1 - STOP_LOSS)) sellShare = 1;
-    else if (coin !== undefined && coin.creatorSoldVol >= CREATOR_SELL_VETO && value < cost * 1.25) sellShare = 1;
-    else if (!h.banked && value >= cost * (1 + BANK_GAIN)) sellShare = BANK_SHARE;
-    else if (value >= cost * (1 + HARD_TP)) sellShare = 1;
-    else if (h.peakValue >= cost * (1 + TRAIL_ARM) && value <= h.peakValue * (1 - TRAIL_GIVEBACK)) sellShare = 1;
-    else if (age > TIME_STOP) sellShare = 1;
+    else if (coin !== undefined && coin.creatorSold && value < cost * 1.05) sellShare = 1;
+    else if (!h.banked && value >= cost * (1 + bankGain)) sellShare = bankShare;
+    else if (!h.banked && slot - h.cycleStartSlot > deadline) sellShare = 1;
+    else if (h.banked && value >= cost * (1 + TAIL_HARD_TP)) sellShare = 1;
+    else if (
+      h.banked &&
+      h.peakValue >= cost * (1 + TRAIL_ARM) &&
+      value <= h.peakValue * (1 - TRAIL_GIVEBACK)
+    )
+      sellShare = 1;
+    else if (age > TAIL_DEADLINE) sellShare = 1;
     else if (coin !== undefined && slot - coin.lastTradeSlot > STALE_SLOTS) sellShare = 1;
+
     if (sellShare <= 0) continue;
-    const tokens = sellShare >= 1 ? pos.token_amount
-      : (pos.token_amount * BigInt(Math.round(sellShare * 1000))) / 1000n;
+    const tokens =
+      sellShare >= 1
+        ? pos.token_amount
+        : (pos.token_amount * BigInt(Math.round(sellShare * 1000))) / 1000n;
     if (tokens <= 0n) continue;
     orders.push({ side: 'sell', mint, token_amount: tokens, max_slippage_bps: 10_000 });
     if (sellShare >= 1) {
       held.delete(mint);
       if (coin !== undefined) coin.cooldownUntil = slot + REENTRY_COOLDOWN;
-    } else { h.banked = true; h.sellPending = true; }
+    } else {
+      // Banked: free the committed stake for a harvest-rebuy cycle.
+      h.banked = true;
+      h.cycles += 1;
+      h.sent = Math.max(0, h.sent * (1 - sellShare));
+      h.sellPending = true;
+    }
   }
+}
+
+function provenCandidate(
+  state: BotState,
+  slot: number,
+  mint: Pubkey,
+  coin: Coin,
+): boolean {
+  if (coin.done || coin.creatorSold) return false;
+  if (coin.entries >= MAX_ENTRIES || slot < coin.cooldownUntil) return false;
+  if (coin.buyers.size < PROVEN_MIN_BUYERS) return false;
+  if (coin.boughtVol <= 0 || coin.boughtVol < coin.soldVol * PROVEN_MIN_FLOW) return false;
+  const curve = state.curves.get(mint);
+  if (curve === undefined || curve.complete) return false;
+  const reserve = Number(curve.real_quote_reserves);
+  if (reserve < PROVEN_MIN_RESERVE || reserve > PROVEN_MAX_RESERVE) return false;
+  const price = priceOf(state, mint);
+  if (price <= 0 || coin.peakPrice <= 0) return false;
+  const dip = 1 - price / coin.peakPrice;
+  return dip >= PROVEN_MIN_DIP && dip <= PROVEN_MAX_DIP;
 }
 
 function buyOrders(state: BotState, slot: number, orders: OrderInput[]): void {
   const caps = state.hello.caps;
-  let free = Number(state.freeCashLamports()) - CASH_BUFFER;
+  let free = Number(state.freeCashLamports());
   let slots = caps.max_open_positions - state.committedPositionCount();
   const eq = equity(state);
+  const canOpen = eq >= EQUITY_FLOOR;
+  const fee = Number(state.txFeeLamports());
 
-  // Winner-only pyramid: add solely into positions already in profit,
-  // with boosted clips once up 20%. A flat or losing position gets no
-  // new capital; its capital is recycled by the exits instead.
+  // Adds and harvest-rebuys first: a working position outranks a
+  // fresh coin for cash. Banked positions only rebuy a real dip
+  // while still in profit; unbanked ones only add while price holds.
   for (const [mint, h] of held) {
     if (orders.length >= caps.max_orders_per_batch - 1) return;
-    if (h.banked || h.clips >= MAX_CLIPS || h.sent >= STAKE_CAP) continue;
-    if (slot - h.lastBuySlot < CLIP_DELAY) continue;
+    if (eq < ADD_EQUITY_FLOOR) break;
+    const cap = stakeCapOf(h);
+    if (h.adds >= MAX_ADDS || h.sent >= cap) continue;
+    if (slot - h.lastBuySlot < ADD_DELAY) continue;
+    if (totalStake() >= MAX_TOTAL_STAKE) break;
     const coin = coins.get(mint);
-    if (coin === undefined || coin.done || coin.creatorSoldVol >= CREATOR_SELL_VETO) continue;
-    const pos = state.positions.get(mint);
-    if (pos === undefined) continue;
-    const cost = Number(pos.cost_lamports);
-    const value = liquidationValue(state, mint);
-    if (cost <= 0 || value < cost * 1.06) continue;
-    const flow = recentFlow(coin, slot);
-    if (flow.buy < flow.sell) continue;
-    const cap = Number(state.maxBuyLamports(mint));
-    // The per-order cap is 1% of reserve, so a boosted winner gets a
-    // second clip in the same batch instead of one oversized order.
-    const clipsNow = value >= cost * BOOST_AT ? 2 : 1;
-    for (let i = 0; i < clipsNow; i++) {
-      if (orders.length >= caps.max_orders_per_batch - 1) break;
-      const amount = Math.min(cap, STAKE_CAP - h.sent, free - MIN_BUY);
-      if (amount < MIN_BUY) break;
-      orders.push({ side: 'buy', mint, quote_lamports: BigInt(Math.floor(amount)), max_slippage_bps: 10_000 });
-      free -= amount + Number(state.txFeeLamports());
-      h.sent += amount; h.clips += 1; h.lastBuySlot = slot;
+    if (coin === undefined || coin.creatorSold || coin.done) continue;
+    const price = priceOf(state, mint);
+    if (price <= 0) continue;
+    if (h.banked) {
+      if (h.cycles >= MAX_CYCLES) continue;
+      const pos = state.positions.get(mint);
+      if (pos === undefined) continue;
+      // Harvest-rebuy: dip off the peak, position still green.
+      if (coin.peakPrice <= 0 || price > coin.peakPrice * REBUY_DIP) continue;
+      if (liquidationValue(state, mint) < Number(pos.cost_lamports)) continue;
+    } else if (
+      price < h.lastBuyPrice * ADD_PRICE_FLOOR ||
+      price < h.firstBuyPrice * 0.9
+    ) {
+      continue;
+    }
+    const amount = Math.min(
+      ADD_SIZE,
+      Number(state.maxBuyLamports(mint)),
+      cap - h.sent,
+      free - CASH_BUFFER,
+    );
+    if (amount < MIN_BUY) continue;
+    orders.push({
+      side: 'buy',
+      mint,
+      quote_lamports: BigInt(Math.floor(amount)),
+      max_slippage_bps: 10_000,
+    });
+    free -= amount + fee;
+    h.sent += amount;
+    h.adds += 1;
+    h.lastBuySlot = slot;
+    h.lastBuyPrice = price;
+    if (h.banked) {
+      h.banked = false; // next bank starts a new cycle
+      h.cycleStartSlot = slot;
+      h.firstBuyPrice = price;
+      h.peakValue = 0;
     }
   }
 
-  if (eq < EQUITY_FLOOR || slots <= 0) return;
-  const candidates: { mint: Pubkey; score: number }[] = [];
+  if (!canOpen || slots <= 0) return;
+
+  const open = (mint: Pubkey, coin: Coin, sleeve: 'launch' | 'proven'): void => {
+    const cap = sleeve === 'launch' ? LAUNCH_STAKE_CAP : PROVEN_STAKE_CAP;
+    const amount = Math.min(
+      cap,
+      Number(state.maxBuyLamports(mint)),
+      MAX_TOTAL_STAKE - totalStake(),
+      free - CASH_BUFFER,
+    );
+    if (amount < MIN_BUY) return;
+    orders.push({
+      side: 'buy',
+      mint,
+      quote_lamports: BigInt(Math.floor(amount)),
+      max_slippage_bps: 10_000,
+    });
+    free -= amount + fee;
+    slots -= 1;
+    coin.entries += 1;
+    held.set(mint, {
+      sleeve,
+      openedSlot: slot,
+      cycleStartSlot: slot,
+      firstBuyPrice: priceOf(state, mint),
+      sent: amount,
+      adds: 0,
+      lastBuySlot: slot,
+      lastBuyPrice: priceOf(state, mint),
+      peakValue: 0,
+      banked: false,
+      cycles: 0,
+      sellPending: false,
+    });
+  };
+
+  // Fresh launches, strongest creator commitment first.
+  const launches: { mint: Pubkey; coin: Coin }[] = [];
+  for (const [mint, coin] of coins) {
+    if (held.has(mint) || coin.done || coin.creatorSold) continue;
+    if (coin.entries > 0) continue; // re-entry goes via proven gates
+    if (slot - coin.createdSlot > MAX_ENTRY_AGE) continue;
+    if (coin.creatorBuy < MIN_CREATOR_BUY) continue;
+    if (coin.boughtVol <= 0 || coin.soldVol / coin.boughtVol > MAX_SELL_RATIO) continue;
+    const curve = state.curves.get(mint);
+    if (curve === undefined || curve.complete) continue;
+    if (Number(curve.real_quote_reserves) < MIN_REAL_RESERVE) continue;
+    launches.push({ mint, coin });
+  }
+  launches.sort((a, b) => b.coin.creatorBuy - a.coin.creatorBuy);
+  for (const { mint, coin } of launches) {
+    if (slots <= 0 || orders.length >= caps.max_orders_per_batch - 1) break;
+    if (totalStake() >= MAX_TOTAL_STAKE) break;
+    open(mint, coin, 'launch');
+  }
+
+  // Proven crowd-dip coins (including cooled-down re-entries),
+  // widest buyer base first, small clips only.
+  const proven: { mint: Pubkey; coin: Coin }[] = [];
   for (const [mint, coin] of coins) {
     if (held.has(mint)) continue;
-    if (slot - coin.lastTradeSlot > FLOW_WINDOW) continue;
-    const score = provenScore(state, mint, coin, slot);
-    if (score > 0) candidates.push({ mint, score });
+    if (provenCandidate(state, slot, mint, coin)) proven.push({ mint, coin });
   }
-  candidates.sort((a, b) => b.score - a.score);
-  for (const { mint } of candidates) {
+  proven.sort((a, b) => b.coin.buyers.size - a.coin.buyers.size);
+  for (const { mint, coin } of proven) {
     if (slots <= 0 || orders.length >= caps.max_orders_per_batch - 1) break;
-    const cap = Number(state.maxBuyLamports(mint));
-    const amount = Math.min(cap, free - MIN_BUY);
-    if (amount < MIN_BUY) continue;
-    orders.push({ side: 'buy', mint, quote_lamports: BigInt(Math.floor(amount)), max_slippage_bps: 10_000 });
-    free -= amount + Number(state.txFeeLamports());
-    slots -= 1;
-    held.set(mint, { openedSlot: slot, sent: amount, clips: 1, lastBuySlot: slot, peakValue: 0, banked: false, sellPending: false });
+    if (totalStake() >= MAX_TOTAL_STAKE) break;
+    open(mint, coin, 'proven');
   }
 }
 
 await runBot({
   onBatch(state, batch) {
-    observe(batch);
+    observe(state, batch);
+    // A bank sell that has landed clears the pending flag via fills.
     for (const fill of batch.fills) {
       const h = held.get(fill.mint);
       if (h !== undefined && fill.side === 'sell') h.sellPending = false;
