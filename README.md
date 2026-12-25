@@ -1,4 +1,4 @@
-# Breadth Crowd-Dip Press with Profit-Lock Ladder
+# Proven-Coin Winner Pyramid with Fast Capital Recycle
 
 [![make.fun](https://make.fun/badge/u-anhtan7d123-pump-fun-6h-paper-sprint-dec-25-192eb899.svg)](https://make.fun/bounty/u-anhtan7d123-pump-fun-6h-paper-sprint-dec-25-192eb899)
 [![rank](https://make.fun/badge/u-anhtan7d123-pump-fun-6h-paper-sprint-dec-25-192eb899/qingwaUU/dev-commitment-launch-scalp-dec25/rank.svg)](https://make.fun/bounty/u-anhtan7d123-pump-fun-6h-paper-sprint-dec-25-192eb899/leaderboard)
@@ -8,25 +8,24 @@ Entry for the make.fun bounty:
 [https://make.fun/bounty/u-anhtan7d123-pump-fun-6h-paper-sprint-dec-25-192eb899](https://make.fun/bounty/u-anhtan7d123-pump-fun-6h-paper-sprint-dec-25-192eb899)
 
 A paper-trading bot for the pump.fun bonding-curve replay harness
-(`agent-fun/replay/v2`). The first version of this entry scalped only
-brand-new launches and was out within minutes (138 fills, about
-+0.035 SOL on the practice board); the paid line sat near +18 SOL with
-ten times the fills, so this version presses established curves for
-breadth, size and hold time instead.
+(`agent-fun/replay/v2`). The paid ten on the practice board banked
++28 to +105 SOL on 441-1762 fills; this entry's first attempt made
+about +0.035 SOL on 138 fills, so this version trades proven coins
+at full clip size with fast turnover instead of scalping launches.
 
-- Entry: real reserve inside an 8-90 SOL band, at least 16 distinct
-  buyers, price dipped 7-38% under its peak (or pressing the peak on
-  heavy inflow), and recent buy flow dominating sell flow.
-- Vetoes: a creator dump of 0.5 SOL or more, or one buyer holding over
-  38% of lifetime buy volume, blocks entry and ends a held trade.
-- Sizing: clip adds every couple of slots under the per-reply cap,
-  compounding up to 3 SOL per coin while the crowd keeps buying,
-  across as many concurrent coins as the position cap allows.
-- Exits: bank 45% at +70%, let the rest run behind a trailing stop
-  armed at +90% (32% giveback) with a +350% hard take profit, cut
-  losers at -20%, long time and staleness stops, re-entry after a
-  cooldown when a curve dips again with its crowd intact.
-- Guardrail: no fresh entries once equity falls under 4.6 SOL.
+- Entry: real reserve 15-85 SOL, at least 22 distinct buyers, a
+  10-32% dip under the peak with buy flow dominating (or a near-peak
+  press on heavy inflow); creator dumps and single-buyer
+  concentration veto entry.
+- Sizing: full per-order clips (1% of reserve), pyramided only into
+  positions already in profit, with a second same-batch clip once a
+  position is up 20%, up to 4.2 SOL per coin. Losing positions never
+  receive new capital.
+- Exits: bank 80% at +60% so capital recycles into the next proven
+  coin, trail the tail, cut losers at -15%, leave stale coins, and
+  re-enter a still-proven curve after a short cooldown.
+- Guardrail: no fresh entries once equity falls under 5.2 SOL, and a
+  small cash buffer is kept uncommitted at all times.
 - Deterministic: no clock, no randomness, no network, no environment
   reads, so both graded executions match byte for byte.
 
