@@ -1,29 +1,29 @@
-// Dev-commitment launch churn with a proven-coin second sleeve,
-// for agent-fun/replay/v2.
+// Press-the-winner compounder: dev-commitment launch churn plus a
+// proven-coin sleeve, for agent-fun/replay/v2. Paper trading only.
 //
-// The first attempt of this entry (creator-commitment launch scalp,
-// 1.5 SOL stake cap, +15% scalp, no re-entry) made money but far too
-// little: 138 fills over 31 mints. The paid places on this board run
-// 586-2803 fills over 31-115 mints and bank several SOL, so this
-// version keeps the profitable launch skeleton and scales its churn:
+// Attempt history on this board: a launch scalp made +0.35% on 138
+// fills; an oversized proven pyramid (4.2 SOL cap, 5.2 floor) blew
+// the 50% drawdown rule at -79.5%; a guarded churn version made
+// +0.86% on 194 fills with 7.4% drawdown. The paid places return
+// 5.4-10.6x on 586-2803 fills with 13-46% drawdown: they bank near
+// 1.48x, pyramid into winners, harvest-rebuy dips, and let tails
+// run. This version moves halfway from guarded to that shape:
 //
-//   * Launch sleeve, gates loosened: creator buy >= 0.2 SOL in the
-//     first two slots, entry age <= 10 slots, real reserve >= 1.5 SOL.
-//     Stake cap 2.2 SOL per coin, split adds every slot while price
-//     holds, bank 55% at +18%, then harvest-rebuy the dip and bank
-//     again (up to three cycles) instead of leaving after one scalp.
-//   * Proven sleeve, small clips: reserve 15-85 SOL, >= 22 distinct
-//     buyers, price 10-32% under its peak with buy flow dominating.
-//     Stake cap 1.2 SOL, bank 60% at +30%, trail the tail.
-//   * Re-entry: a coin exited whole can be bought again after a
-//     25-slot cooldown if it still passes the proven gates (max
-//     three entries per mint), so one runner can pay several times.
+//   * Launch sleeve, gates loosened: creator buy >= 0.1 SOL in the
+//     first two slots, entry age <= 14 slots, real reserve >= 0.8.
+//     Stake cap 3.0 SOL, split adds every slot while price holds,
+//     bank only 40% at +40%, then dip-rebuy or press-the-peak for
+//     up to six cycles instead of leaving after one scalp.
+//   * Proven sleeve: reserve 8-110 SOL, >= 14 distinct buyers,
+//     price 5-45% under its peak, buy flow at least matching sells.
+//     Stake cap 2.0 SOL, bank 50% at +60%, trail the tail wide.
+//   * Re-entry: a coin exited whole can be bought again after an
+//     8-slot cooldown through the proven gates (max six entries
+//     per mint), so one runner can pay several times.
 //
-// Guardrails are deliberately tighter than a previous attempt that
-// blew the 50% drawdown rule with a 4.2 SOL stake cap and a 5.2 SOL
-// equity floor: here no fresh coin opens under 7.3 SOL equity, total
-// committed stake is capped, losers are cut at -13%, and adds only
-// ever go into positions already in profit once banked.
+// Guardrails keep a buffer over the 50% drawdown line: no fresh
+// coin under 6.2 SOL equity, total committed stake capped at 9,
+// losers cut at -16%, adds into banked positions only while green.
 //
 // Pure function of the batch stream: no clock, no randomness, no I/O,
 // so the two graded executions produce byte-identical action logs.
@@ -32,54 +32,62 @@ import { runBot, type Batch, type BotState, type OrderInput, type Pubkey } from 
 
 const SOL = 1_000_000_000;
 
-// Launch sleeve gates, read off the opening tape.
-const MAX_ENTRY_AGE = 10; // slots after the CreateEvent
-const MIN_CREATOR_BUY = 0.2 * SOL; // creator buys in the first two slots
-const MIN_REAL_RESERVE = 1.5 * SOL; // curve real SOL at decision time
-const MAX_SELL_RATIO = 1.2; // sold / bought volume on the opening tape
+// Launch sleeve gates, read off the opening tape. Loosened versus
+// the previous attempt (creator 0.2, reserve 1.5, age 10), which
+// only filled 194 times while the paid places filled 586-2803.
+const MAX_ENTRY_AGE = 14; // slots after the CreateEvent
+const MIN_CREATOR_BUY = 0.1 * SOL; // creator buys in the first two slots
+const MIN_REAL_RESERVE = 0.8 * SOL; // curve real SOL at decision time
+const MAX_SELL_RATIO = 1.6; // sold / bought volume on the opening tape
 
 // Proven sleeve gates, for curves that already drew a crowd.
-const PROVEN_MIN_RESERVE = 15 * SOL;
-const PROVEN_MAX_RESERVE = 85 * SOL;
-const PROVEN_MIN_BUYERS = 22;
-const PROVEN_MIN_DIP = 0.1; // price at least 10% under peak
-const PROVEN_MAX_DIP = 0.32; // but not a collapse
-const PROVEN_MIN_FLOW = 1.2; // bought volume vs sold volume
+const PROVEN_MIN_RESERVE = 8 * SOL;
+const PROVEN_MAX_RESERVE = 110 * SOL;
+const PROVEN_MIN_BUYERS = 14;
+const PROVEN_MIN_DIP = 0.05; // price at least 5% under peak
+const PROVEN_MAX_DIP = 0.45; // but not a collapse
+const PROVEN_MIN_FLOW = 0.9; // bought volume vs sold volume
 
 // Sizing: first buy is whatever the per-reply cap allows (1% of the
-// real reserve), then split adds up to the stake cap.
-const LAUNCH_STAKE_CAP = 2.2 * SOL;
-const PROVEN_STAKE_CAP = 1.2 * SOL;
-const ADD_SIZE = 0.9 * SOL;
-const MAX_ADDS = 40;
+// real reserve), then split adds up to the stake cap. Caps sit
+// between the timid previous attempt (2.2/1.2, +0.86%) and the
+// blown one (4.2 with a 5.2 floor, -79.5% non-compliant).
+const LAUNCH_STAKE_CAP = 3.0 * SOL;
+const PROVEN_STAKE_CAP = 2.0 * SOL;
+const ADD_SIZE = 1.1 * SOL;
+const MAX_ADDS = 60;
 const ADD_DELAY = 1; // slots between buys on one coin
-const ADD_PRICE_FLOOR = 0.94; // add only if price >= 94% of last buy
+const ADD_PRICE_FLOOR = 0.9; // add only if price >= 90% of last buy
 const MIN_BUY = 0.012 * SOL; // below this the tx fee eats the trade
-const CASH_BUFFER = 0.3 * SOL; // never commit the last of the cash
-const MAX_TOTAL_STAKE = 7 * SOL; // committed across all open coins
+const CASH_BUFFER = 0.2 * SOL; // never commit the last of the cash
+const MAX_TOTAL_STAKE = 9 * SOL; // committed across all open coins
 
-// Exits.
-const STOP_LOSS = 0.13;
-const LAUNCH_BANK_GAIN = 0.18; // bank the launch leg here
-const LAUNCH_BANK_SHARE = 0.55;
-const LAUNCH_DEADLINE = 22; // slots to bank or leave whole
-const PROVEN_BANK_GAIN = 0.3;
-const PROVEN_BANK_SHARE = 0.6;
-const PROVEN_DEADLINE = 150;
-const MAX_CYCLES = 3; // bank / harvest-rebuy rounds per entry
-const REBUY_DIP = 0.88; // rebuy at <= 88% of the coin peak price
-const TAIL_HARD_TP = 1.5; // tail exits at +150% over cost
-const TRAIL_ARM = 0.35; // trailing stop arms at +35% peak value
-const TRAIL_GIVEBACK = 0.3; // and exits 30% under the peak
-const TAIL_DEADLINE = 500; // slots, tail included
-const STALE_SLOTS = 45; // no trades for this long: leave
-const REENTRY_COOLDOWN = 25; // slots before a coin can be re-bought
-const MAX_ENTRIES = 3; // per mint, across the whole replay
+// Exits: bank later and smaller than before (was 55% at +18% with a
+// 22-slot whole-exit deadline, which cut every slow runner). The
+// paid places bank around 1.48x and let tails run, so winners get
+// room and harvest-rebuy cycles compound instead of leaving.
+const STOP_LOSS = 0.16;
+const LAUNCH_BANK_GAIN = 0.4; // bank the launch leg here
+const LAUNCH_BANK_SHARE = 0.4;
+const LAUNCH_DEADLINE = 70; // slots to bank or leave whole
+const PROVEN_BANK_GAIN = 0.6;
+const PROVEN_BANK_SHARE = 0.5;
+const PROVEN_DEADLINE = 350;
+const MAX_CYCLES = 6; // bank / harvest-rebuy rounds per entry
+const REBUY_DIP = 0.93; // rebuy at <= 93% of the coin peak price
+const TAIL_HARD_TP = 2.5; // tail exits at +250% over cost
+const TRAIL_ARM = 0.8; // trailing stop arms at +80% peak value
+const TRAIL_GIVEBACK = 0.4; // and exits 40% under the peak
+const TAIL_DEADLINE = 900; // slots, tail included
+const STALE_SLOTS = 90; // no trades for this long: leave
+const REENTRY_COOLDOWN = 8; // slots before a coin can be re-bought
+const MAX_ENTRIES = 6; // per mint, across the whole replay
 
 // Portfolio guard: stop opening new coins under this equity so the
-// 50% drawdown guardrail can never be threatened by fresh entries.
-const EQUITY_FLOOR = 7.3 * SOL;
-const ADD_EQUITY_FLOOR = 6.8 * SOL;
+// 50% drawdown guardrail (5 SOL on a 10 SOL start) keeps a buffer
+// even if every open coin gaps through its stop together.
+const EQUITY_FLOOR = 6.2 * SOL;
+const ADD_EQUITY_FLOOR = 5.8 * SOL;
 const FEE_KEEP = 0.9875; // liquidation value haircut for curve fees
 
 interface Coin {
@@ -317,9 +325,18 @@ function buyOrders(state: BotState, slot: number, orders: OrderInput[]): void {
       if (h.cycles >= MAX_CYCLES) continue;
       const pos = state.positions.get(mint);
       if (pos === undefined) continue;
-      // Harvest-rebuy: dip off the peak, position still green.
-      if (coin.peakPrice <= 0 || price > coin.peakPrice * REBUY_DIP) continue;
+      // Two ways back in after banking, position still green either
+      // way: harvest-rebuy a dip off the peak, or press a winner
+      // that is printing at its peak with real profit already in
+      // hand (the pyramid the paid places run). The dead zone
+      // between dip and peak is where churn goes to die, so skip it.
       if (liquidationValue(state, mint) < Number(pos.cost_lamports)) continue;
+      const dipRebuy = coin.peakPrice > 0 && price <= coin.peakPrice * REBUY_DIP;
+      const pressWinner =
+        coin.peakPrice > 0 &&
+        price >= coin.peakPrice * 0.98 &&
+        liquidationValue(state, mint) >= Number(pos.cost_lamports) * 1.2;
+      if (!dipRebuy && !pressWinner) continue;
     } else if (
       price < h.lastBuyPrice * ADD_PRICE_FLOOR ||
       price < h.firstBuyPrice * 0.9
